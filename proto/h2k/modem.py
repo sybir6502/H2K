@@ -13,6 +13,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from functools import lru_cache
+
 import numpy as np
 from scipy.signal import firwin
 
@@ -158,19 +160,26 @@ class RxBurst:
     sl: int | None = None
     n_blocks: int | None = None
     blocks: list = field(default_factory=list)  # bytes lub None (błąd CRC)
+    carrier_db: np.ndarray | None = None        # średnie |H|^2 na nośnych [dB wzgl. maks.]
 
     @property
     def header_ok(self) -> bool:
         return self.sl is not None
 
 
-_LPF = firwin(201, 1350, fs=FS)
+LPF_CUTOFF = 1350.0   # pasmo nośnych +-1125 Hz plus zapas
+CFO_MAX_DEFAULT = 100.0
 
 
-def _downconvert(audio: np.ndarray) -> np.ndarray:
+@lru_cache(maxsize=8)
+def _lpf(cutoff: float) -> np.ndarray:
+    return firwin(201, cutoff, fs=FS)
+
+
+def _downconvert(audio: np.ndarray, fc: float = FC, cutoff: float = LPF_CUTOFF) -> np.ndarray:
     n = np.arange(len(audio))
-    bb = audio * np.exp(-2j * np.pi * FC * n / FS) * np.sqrt(2)
-    return np.convolve(bb, _LPF, mode="same")
+    bb = audio * np.exp(-2j * np.pi * fc * n / FS) * np.sqrt(2)
+    return np.convolve(bb, _lpf(float(cutoff)), mode="same")
 
 
 def _schmidl_cox(r: np.ndarray):
@@ -307,9 +316,22 @@ def _fft_symbols(r: np.ndarray, first: int, count: int) -> np.ndarray:
     return np.fft.fft(r[idx], axis=1)[:, BINS] / np.sqrt(NFFT)
 
 
-def demodulate(audio: np.ndarray, iters: int = 50) -> RxBurst | None:
-    """Wyszukuje pierwszy (najsilniejszy) burst w buforze audio i go dekoduje."""
-    r = _downconvert(np.asarray(audio, dtype=float))
+def _carrier_profile(H: np.ndarray) -> np.ndarray:
+    p = np.mean(np.abs(H) ** 2, axis=0)
+    return 10 * np.log10(np.maximum(p, 1e-12) / p.max())
+
+
+def demodulate(audio: np.ndarray, iters: int = 50,
+               cfo_max: float = CFO_MAX_DEFAULT) -> RxBurst | None:
+    """Wyszukuje pierwszy (najsilniejszy) burst w buforze audio i go dekoduje.
+
+    cfo_max: maksymalne odstrojenie nadajnika względem odbiornika [Hz]. Szerszy
+    zakres (np. 300 Hz dla FT-817 bez TCXO na wyższych pasmach) zwiększa nieco
+    ryzyko fałszywej synchronizacji przy bardzo niskim SNR.
+    """
+    audio = np.asarray(audio, dtype=float)
+    wide = min(LPF_CUTOFF + max(cfo_max - CFO_MAX_DEFAULT, 0.0), 0.47 * FS)
+    r = _downconvert(audio, FC, wide)
     if len(r) < PREAMBLE_LEN + HDR_SYMS * NSYM:
         return None
     P, metric = _schmidl_cox(r)
@@ -335,16 +357,18 @@ def demodulate(audio: np.ndarray, iters: int = 50) -> RxBurst | None:
     seg = r[lo:hi]
     nn = np.arange(len(seg))
     best = (-1.0, 0, 0.0)
-    for df in (-FS / P1_HALF, 0.0, FS / P1_HALF):
+    step = FS / P1_HALF
+    kmax = max(1, int(np.ceil((cfo_max - step / 2) / step)))
+    for df in step * np.arange(-kmax, kmax + 1):
         c = np.abs(np.correlate(seg * np.exp(-2j * np.pi * df * nn / FS), P2_TIME, "valid"))
         i = int(np.argmax(c))
         if c[i] > best[0]:
             best = (c[i], i, df)
     _, i, df = best
     p2_start = lo + i
-    if df:
-        r = r * np.exp(-2j * np.pi * df * n / FS)
-        cfo += df
+    cfo += df
+    # Ponowna konwersja z korekcją częstotliwości i właściwym filtrem pasma.
+    r = _downconvert(audio, FC + cfo, LPF_CUTOFF)
 
     snr_db = _estimate_snr(r, p2_start - NCP - P1_REPS * NFFT)
     data_first = p2_start + NFFT  # początek (z CP) pierwszego symbolu nagłówka
@@ -356,6 +380,7 @@ def demodulate(audio: np.ndarray, iters: int = 50) -> RxBurst | None:
         return res
     Yh = _fft_symbols(r, data_first, HDR_SYMS)
     Hh = channel_estimate(Yh, snr_db)
+    res.carrier_db = _carrier_profile(Hh)
     acc = np.zeros(HDR_CODED)
     pos = _header_positions()
     j = 0
@@ -381,6 +406,7 @@ def demodulate(audio: np.ndarray, iters: int = 50) -> RxBurst | None:
 
     Y = _fft_symbols(r, data_first, n_syms)
     H = channel_estimate(Y, snr_db)
+    res.carrier_db = _carrier_profile(H)
     llr = []
     for s in range(HDR_SYMS, n_syms):
         m = data_mask(s)

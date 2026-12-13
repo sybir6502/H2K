@@ -17,7 +17,7 @@ from scipy.signal import resample_poly
 
 from .channel import PRESETS, apply_channel
 from .modem import demodulate, modulate
-from .profile import FS, PAYLOAD_BYTES, SPEED_LEVELS
+from .profile import FC, FS, K0, NFFT, PAYLOAD_BYTES, SPEED_LEVELS
 
 
 def _snr_range(spec: str) -> list[float]:
@@ -49,7 +49,7 @@ def cmd_sim(args) -> None:
                 cfo = rng.uniform(-args.cfo, args.cfo) if args.cfo else 0.0
                 y = apply_channel(x, args.channel, snr, cfo, p, rng)
                 airtime += len(a) / FS
-                r = demodulate(y)
+                r = demodulate(y, cfo_max=max(100.0, args.cfo + 20))
                 if r is None or abs(r.start - lead) > 40:
                     continue
                 det += 1
@@ -87,6 +87,18 @@ def cmd_tx(args) -> None:
           f"burst {len(a) / FS:.2f} s")
 
 
+def _print_profile(db: np.ndarray, group: int = 4) -> None:
+    """Charakterystyka toru (nadajnik + radio + kanał) na nośnych, grupami po 4."""
+    print("charakterystyka toru [dB wzgl. maks.]:")
+    for g in range(0, len(db), group):
+        k = np.arange(g, min(g + group, len(db)))
+        f0 = FC + (K0 + k[0]) * FS / NFFT
+        f1 = FC + (K0 + k[-1]) * FS / NFFT
+        v = 10 * np.log10(np.mean(10 ** (db[k] / 10)))
+        bar = "#" * max(0, int(round(30 + v)))
+        print(f"  {f0:6.0f}-{f1:6.0f} Hz {v:6.1f} {bar}")
+
+
 def cmd_rx(args) -> None:
     rate, x = wavfile.read(args.wav)
     if x.ndim > 1:
@@ -98,11 +110,13 @@ def cmd_rx(args) -> None:
         g = np.gcd(rate, FS)
         x = resample_poly(x, FS // g, rate // g)
     t0 = time.time()
-    r = demodulate(x)
+    r = demodulate(x, cfo_max=args.cfo_max)
     if r is None:
         sys.exit("nie wykryto burstu")
     print(f"burst od {r.start / FS:.3f} s, CFO {r.cfo_hz:+.1f} Hz, SNR {r.snr_db:.1f} dB, "
           f"metryka S-C {r.sc_metric:.3f}")
+    if args.chan and r.carrier_db is not None:
+        _print_profile(r.carrier_db)
     if not r.header_ok:
         sys.exit("błąd nagłówka (CRC)")
     good = sum(b is not None for b in r.blocks)
@@ -143,6 +157,10 @@ def main(argv=None) -> None:
     r = sub.add_parser("rx", help="odbierz burst z pliku WAV")
     r.add_argument("wav")
     r.add_argument("--out", help="zapisz dane do pliku zamiast wypisywać")
+    r.add_argument("--cfo-max", type=float, default=100.0,
+                   help="maks. odstrojenie nadajnika [Hz] (FT-817 bez TCXO: 300)")
+    r.add_argument("--chan", action="store_true",
+                   help="pokaż charakterystykę toru audio na nośnych")
     r.set_defaults(func=cmd_rx)
 
     args = p.parse_args(argv)
